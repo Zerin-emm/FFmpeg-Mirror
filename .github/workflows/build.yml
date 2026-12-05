@@ -1,0 +1,142 @@
+name: Mirror FFmpeg
+
+# 本仓库只做“镜像 / 转存”，不编译、不修改 FFmpeg：
+#   检测 gyan.dev 上 FFmpeg 的最新正式版 → 下载对应 Windows x64 的 full_build.7z →
+#   用 gyan 公布的 sha256 校验 → 重新发布成本仓库的 release（附 GPL 源码链接）。
+# 采用 gyan.dev（官方推荐的 Windows 构建源之一），因为 ffmpeg.org 官方只发源码、不发 Windows 二进制，
+# 而 gyan 的版本化包 ffmpeg-<ver>-full_build.7z 尺寸较小（~75MB）且每版固定。
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '要镜像的 FFmpeg 版本（如 9.1，留空=自动取 gyan 最新正式版）'
+        required: false
+        type: string
+  schedule:
+    # cron 用 UTC：00:00 UTC = 08:00 Asia/Shanghai，每天做一次轻量“版本检查”。
+    # 没有新版本时只查一次版本号就结束（几乎不耗资源）；有新版本才下载并发布。
+    - cron: '0 0 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mirror-ffmpeg
+  cancel-in-progress: true
+
+jobs:
+  resolve:
+    name: Resolve upstream version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      exists: ${{ steps.v.outputs.exists }}
+    steps:
+      - id: v
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REQUESTED: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -n "${REQUESTED}" ]; then
+            ver="${REQUESTED#v}"
+          else
+            # gyan 的 release-version 就是“当前最新正式版”，例如 9.1
+            ver="$(curl -fsSL --retry 3 https://www.gyan.dev/ffmpeg/builds/release-version | tr -d '[:space:]')"
+          fi
+          if ! printf '%s' "$ver" | grep -Eq '^[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
+            echo "无法识别的版本号：'$ver'" >&2
+            exit 1
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          if gh release view "v$ver" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  mirror:
+    name: Fetch and verify
+    needs: resolve
+    if: needs.resolve.outputs.exists == 'false'
+    runs-on: ubuntu-latest
+    steps:
+      - name: 下载 gyan 版本化包并校验 gyan 的 sha256
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver='${{ needs.resolve.outputs.version }}'
+          base='https://www.gyan.dev/ffmpeg/builds/packages'
+          mkdir -p out
+          echo "== 下载 ffmpeg-$ver-full_build.7z =="
+          curl -fL -A 'Mozilla/5.0' --retry 5 --retry-delay 5 --retry-all-errors \
+               -o out/src.7z "$base/ffmpeg-$ver-full_build.7z"
+          echo "== 下载 gyan 的 .sha256 =="
+          curl -fL -A 'Mozilla/5.0' --retry 5 --retry-all-errors \
+               -o want.sha256 "$base/ffmpeg-$ver-full_build.7z.sha256"
+          want="$(tr -d '[:space:]' < want.sha256 | tr 'A-F' 'a-f')"
+          got="$(sha256sum out/src.7z | cut -d' ' -f1)"
+          echo "want=$want"
+          echo "got =$got"
+          if [ "$want" != "$got" ]; then
+            echo 'gyan sha256 校验失败，已中止' >&2
+            exit 1
+          fi
+          # 固定文件名，保证 releases/latest/download/ffmpeg-win-x64.7z 永远是“最新那版”的稳定直链
+          mv out/src.7z out/ffmpeg-win-x64.7z
+          ( cd out && sha256sum ffmpeg-win-x64.7z > ffmpeg-win-x64.7z.sha256 )
+          cat out/ffmpeg-win-x64.7z.sha256
+          echo "SIZE=$(stat -c%s out/ffmpeg-win-x64.7z)" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-mirror
+          path: |
+            out/ffmpeg-win-x64.7z
+            out/ffmpeg-win-x64.7z.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: [resolve, mirror]
+    if: needs.resolve.outputs.exists == 'false'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-mirror
+          path: out
+
+      - name: 生成 release 说明（含 GPL 源码链接）
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver='${{ needs.resolve.outputs.version }}'
+          cat > notes.md <<EOF
+          FFmpeg ${ver}（Windows x64，静态 GPL 构建，来源：gyan.dev）
+
+          | 文件 | 说明 |
+          |---|---|
+          | \`ffmpeg-win-x64.7z\` | 解压得到 \`ffmpeg-${ver}-full_build\\\` 目录（bin/ doc/ presets/），内含 ffmpeg / ffplay / ffprobe |
+          | \`ffmpeg-win-x64.7z.sha256\` | 对应的 SHA-256 |
+
+          **本仓库仅做镜像/转存，不修改、不重新编译二进制。** 二进制版权归 FFmpeg 项目，按 **GPLv3** 分发。
+
+          GPL 对应源码（Source offer）：
+          - FFmpeg ${ver} 源码：https://ffmpeg.org/releases/ffmpeg-${ver}.tar.xz
+          - 构建配置与来源说明：https://www.gyan.dev/ffmpeg/builds/
+          EOF
+          echo '---- notes.md ----'
+          cat notes.md
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.resolve.outputs.version }}
+          name: FFmpeg ${{ needs.resolve.outputs.version }} (win-x64)
+          body_path: notes.md
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
+          files: |
+            out/ffmpeg-win-x64.7z
+            out/ffmpeg-win-x64.7z.sha256
